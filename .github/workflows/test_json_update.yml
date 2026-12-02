@@ -1,0 +1,103 @@
+name: Test EXFOR JSON generation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exfor-json-test
+  cancel-in-progress: false
+
+jobs:
+  json:
+    if: github.repository == 'shinokumura/exforparser'
+    runs-on: ubuntu-latest
+    env:
+      EXFORPARSER_DATA_DIR: ${{ github.workspace }}/nucleardata
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - name: Read current master revision
+        id: master
+        shell: bash
+        run: |
+          sha=$(git ls-remote --exit-code https://github.com/shinokumura/exfor_master.git refs/heads/main | cut -f1)
+          test "${#sha}" -eq 40
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check if this master revision already passed
+        id: tested
+        uses: actions/cache/restore@v5
+        with:
+          path: .exfor-json-tested
+          key: exfor-json-tested-${{ steps.master.outputs.sha }}
+          lookup-only: true
+
+      - name: Check out parser
+        if: steps.tested.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out master revision
+        if: steps.tested.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: shinokumura/exfor_master
+          ref: ${{ steps.master.outputs.sha }}
+          path: nucleardata/EXFOR/exfor_master
+          persist-credentials: false
+
+      - name: Set up Python
+        if: steps.tested.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install JSON conversion dependencies
+        if: steps.tested.outputs.cache-hit != 'true'
+        run: |
+          # The companion DOI package is used by database commands.
+          sed '/^doi-ref-parsing @ /d' requirements.txt > "$RUNNER_TEMP/exfor-json-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/exfor-json-requirements.txt"
+
+      - name: Generate and verify JSON
+        if: steps.tested.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          MASTER_SHA: ${{ steps.master.outputs.sha }}
+        run: |
+          master_dir="$EXFORPARSER_DATA_DIR/EXFOR/exfor_master"
+          json_dir="$EXFORPARSER_DATA_DIR/EXFOR/exfor_json/json"
+          mkdir -p "$json_dir"
+          python -c 'import logging; logging.basicConfig(filename="parsing.log", level=logging.INFO); from exforparser.json_converter import convert_all; convert_all()' > conversion.log
+          if grep '^ERROR:' parsing.log; then
+            exit 1
+          fi
+          expected=$(git -C "$master_dir" ls-tree -r --name-only HEAD -- exforall/ | awk '/\.x4$/ {count++} END {print count+0}')
+          actual=$(find "$json_dir" -type f -name '*.json' | awk 'END {print NR}')
+          printf 'Master revision %s generated %s of %s expected JSON files.\n' "$MASTER_SHA" "$actual" "$expected" >> "$GITHUB_STEP_SUMMARY"
+          test "$expected" -gt 0
+          test "$actual" -eq "$expected"
+          echo "$MASTER_SHA" > .exfor-json-tested
+
+      - name: Upload test results
+        if: always() && steps.tested.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: exfor-json-test-results
+          path: |
+            conversion.log
+            parsing.log
+            nucleardata/EXFOR/exfor_json/json/128/12898.json
+
+      - name: Remember successful conversion
+        if: steps.tested.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .exfor-json-tested
+          key: ${{ steps.tested.outputs.cache-primary-key }}
